@@ -67,9 +67,10 @@ clock and reset controller with the cooling fan on `PWM1`.
 To boot the prebuilt release `kernel.macho` on V2 hardware without recompiling XNU on a Mac, `tools/patch_kernel_v2.py`
 applies two binary patches:
 
-- Neutralizing OLED MIPI DCS commands in `drivers/SwitchBrightness/TegraPanel.cpp`: `_tegra_panel_set_brightness`,
-  `_tegra_panel_power_off`, and `_tegra_panel_power_on` are patched to `mov w0, #0; ret`, and
-  `_tegra_panel_boot_brightness` is patched to `mov w0, #1024; ret` so `SwitchBacklight` initializes at 50% scale.
+- Driving the LCD backlight from `drivers/SwitchBrightness/TegraPanel.cpp`: `_tegra_panel_set_brightness` writes the
+  level to `PWM0`, and `_tegra_panel_boot_brightness` reads back the level Hekate left there.
+  `_tegra_panel_power_off` and `_tegra_panel_power_on` are patched to `mov w0, #0; ret`, because the OLED commands they
+  send mean nothing to this panel. The backlight therefore stays on until the console powers off.
 - Preserving the V2 LCD backlight in `SwitchThermal::fanPowerOn()` (`drivers/SwitchPower/SwitchThermal.cpp`): writing
   `RST_DEV_L_SET` (`CAR +0x300`) or `CLK_ENB_L_CLR` (`CAR +0x324`) resets the shared PWM controller and kills `PWM0`.
   The patcher NOPs both stores while leaving `CLK_SOURCE_PWM`, `CLK_ENB_L_SET`, and `RST_DEV_L_CLR` intact for `PWM1`.
@@ -80,7 +81,7 @@ During Linux packaging, `tools/v2_linux_build.sh` also makes three board-level c
   to `0x38000` (224 KiB) so Switchroot's `iowa.dtb` (`198,581` bytes) fits.
 - Preserves `"nintendo,aula"` in the generated Apple Device Tree so `switch_idle_board()` stays active in the prebuilt
   XNU kernel.
-- Writes `switch-no-sleep=1` to `bootargs.txt`.
+- Writes `switch-no-sleep=1` to `bootargs.txt`. Leave it there: suspend panics on any panel but the OLED's.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -114,6 +115,9 @@ APFS image without touching `bl33.bin` or recompiling XNU, and uploads three art
 - `ios17-launchd-and-installd`: `launchd.plist`, `launchd.plist.sig`, `launchd.trustcache`, `launchd.sha256`, and
   `installd` built for `21H461`.
 - `ios17-release-assets`: the verified prebuilt archive bundle (`SHA256SUMS`, `image-inputs.tar`, `sd.zip`).
+
+The image and the release bundle contain Apple's files and the artifacts of a public repository can be downloaded by
+anyone, so they expire after a day. Download them as soon as the run finishes, then delete them from the run's page.
 
 Download `ios17-launchd-and-installd` into `./build-inputs/launchd-dir/`.
 

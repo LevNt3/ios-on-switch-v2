@@ -63,3 +63,8 @@ bundles/
 
 /build-inputs/
 /out/
+
+# Boot images hold Apple kernel extensions
+/v2-boot-backup/
+bl33.bin
+!/bazel/pinned/firmware/bl33.bin

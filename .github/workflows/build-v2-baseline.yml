@@ -279,7 +279,7 @@ jobs:
           name: ios17-sii-baseline
           path: ${{ runner.temp }}/sd-image
           compression-level: 0
-          retention-days: 14
+          retention-days: 1
           if-no-files-found: error
 
       - name: Upload 21H461 launchd catalog and patched installd
@@ -287,7 +287,7 @@ jobs:
         with:
           name: ios17-launchd-and-installd
           path: ${{ runner.temp }}/launchd-dir
-          retention-days: 14
+          retention-days: 1
           if-no-files-found: error
 
       - name: Upload release-assets bundle (for Linux Stage 1 script)
@@ -297,5 +297,5 @@ jobs:
           name: ios17-release-assets
           path: ${{ env.SWITCH_RELEASE_DIR }}
           compression-level: 0
-          retention-days: 14
+          retention-days: 1
           if-no-files-found: error
